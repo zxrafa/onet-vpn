@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ONet VPN</string>
+    <string name="vpn_channel_name">Status da Conexão VPN</string>
+    <string name="vpn_channel_desc">Mantém o túnel ONet VPN ativo em segundo plano.</string>
+</resources>

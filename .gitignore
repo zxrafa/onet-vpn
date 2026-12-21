@@ -1,0 +1,13 @@
+# Server runtime artifacts
+server/.env
+server/certs/
+server/config.json
+
+# Android local/build files
+android/local.properties
+android/.gradle/
+android/build/
+android/app/build/
+android/app/libs/*.aar
+*.iml
+.idea/

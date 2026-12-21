@@ -1,0 +1,27 @@
+services:
+  onet-xray:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: onet-xray
+    restart: unless-stopped
+    mem_limit: 150m
+    memswap_limit: 150m
+    read_only: true
+    tmpfs:
+      - /tmp
+    ports:
+      - "443:443/tcp"
+      - "10080:10080/tcp"
+    volumes:
+      - ./config.json:/etc/xray/config.json:ro
+      - ./certs:/etc/xray/certs:ro
+    environment:
+      - GOMEMLIMIT=100MiB
+      - GOGC=50
+      - TZ=America/Sao_Paulo
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
