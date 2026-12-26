@@ -9,7 +9,24 @@ Cliente Android nativo (**Kotlin + Jetpack Compose + Material 3 + Xray-core**) o
   - Núcleo embutido: `AndroidLibXrayLite v26.12.11`
   - Padrões para TIM 4G/5G: `MTU 1400`, Dual-Stack `IPv4 + IPv6`, DNS `1.1.1.1` / `8.8.8.8`, reconexão automática `Wi-Fi ↔ Dados Móveis`.
 
-## Subir Backend na VPS (AcquaCloud)
+## Deploy na AcquaCloud (GitHub PaaS)
+
+A raiz deste repositório já possui o `Dockerfile` + `docker-entrypoint.sh` prontos para a AcquaCloud (Nginx com healthcheck em `/` e `/health` + proxy WebSocket em `/ws` para o Xray-core interno):
+
+1. Em **Criar aplicação**, escolha **GitHub** → repositório `zxrafa/onet-vpn` (branch `main`).
+2. Tipo: **Web** (com HTTPS automático `*.acq.lat`).
+3. Porta: **`8080`** (lê automaticamente a variável `PORT`).
+4. Variáveis opcionais:
+   - `VLESS_UUID` (padrão: `4ad08bb6-4f7a-4553-a085-a91b19e63a25`)
+   - `WS_PATH` (padrão: `/ws`)
+   - `PUBLIC_HOST` (ex.: `seu-app.acq.lat`)
+5. Após o deploy, copie o link `vless://` exibido nos logs (trocando `SEU-APP.acq.lat` pelo domínio gerado) e importe no app (**Colar vless://** → **Validar e Importar**).
+
+```text
+vless://4ad08bb6-4f7a-4553-a085-a91b19e63a25@SEU-APP.acq.lat:443?encryption=none&security=tls&type=ws&path=%2Fws&sni=SEU-APP.acq.lat&host=SEU-APP.acq.lat&fp=chrome#ONet-AcquaCloud
+```
+
+## Deploy Alternativo em VPS Linux (Docker Compose)
 
 ```bash
 git clone https://github.com/zxrafa/onet-vpn.git
@@ -17,7 +34,5 @@ cd onet-vpn/server
 chmod +x setup-vps.sh
 ./setup-vps.sh --domain vpn.seudominio.com   # ou apenas ./setup-vps.sh
 ```
-
-Copie o link `vless://...#ONet-TLS-443` gerado no terminal e cole no app (**Colar vless://** → **Validar e Importar**).
 
 > Para compilar o app a partir do código-fonte, baixe `libv2ray.aar` de `https://github.com/2dust/AndroidLibXrayLite/releases` em `android/app/libs/libv2ray.aar` e execute `./gradlew assembleDebug`.
