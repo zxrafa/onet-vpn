@@ -50,7 +50,10 @@ class MainActivity : ComponentActivity() {
         val cm = getSystemService(ConnectivityManager::class.java)
         if (cm != null) {
             VpnStateHolder.updateStats {
-                it.copy(activeNetworkLabel = NetworkHandoverMonitor.currentNetworkLabel(cm))
+                it.copy(
+                    activeNetworkLabel = NetworkHandoverMonitor.currentNetworkLabel(cm),
+                    networkWarning = NetworkHandoverMonitor.currentNetworkWarning(cm)
+                )
             }
         }
 
@@ -59,7 +62,8 @@ class MainActivity : ComponentActivity() {
                 ONetApp(
                     onRequestConnect = { requestConnect() },
                     onRequestDisconnect = { ONetVpnService.stop(this) },
-                    onRequestPing = { ONetVpnService.measurePing(this) }
+                    onRequestPing = { ONetVpnService.measurePing(this) },
+                    onRequestDiagnostic = { ONetVpnService.runDiagnostic(this) }
                 )
             }
         }

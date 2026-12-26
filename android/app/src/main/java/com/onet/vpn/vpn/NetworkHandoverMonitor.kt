@@ -15,8 +15,8 @@ class NetworkHandoverMonitor(
     private val connectivityManager: ConnectivityManager,
     private val scope: CoroutineScope,
     private val onUnderlyingNetworksChanged: (Array<Network>?) -> Unit,
-    private val onNetworkLabelChanged: (String) -> Unit,
-    private val onHandover: () -> Unit
+    private val onNetworkStatusChanged: (label: String, warning: String?) -> Unit,
+    private val onHandover: (Network) -> Unit
 ) {
     private var upstream: Network? = null
     private var handoverJob: Job? = null
@@ -34,29 +34,36 @@ class NetworkHandoverMonitor(
             val previous = upstream
             upstream = network
             onUnderlyingNetworksChanged(arrayOf(network))
-            updateLabel(network)
+            updateStatus(network)
 
             if (previous != null && previous != network) {
-                scheduleHandover()
+                scheduleHandover(network)
             }
         }
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-            onUnderlyingNetworksChanged(arrayOf(network))
-            onNetworkLabelChanged(describeCapabilities(networkCapabilities))
+            if (upstream == null || upstream == network) {
+                upstream = network
+                onUnderlyingNetworksChanged(arrayOf(network))
+                onNetworkStatusChanged(
+                    describeCapabilities(networkCapabilities),
+                    detectWarning(networkCapabilities)
+                )
+            }
         }
 
         override fun onLost(network: Network) {
             if (upstream == network) {
                 upstream = null
                 onUnderlyingNetworksChanged(null)
-                onNetworkLabelChanged("Sem conexão")
+                onNetworkStatusChanged("Sem conexão", "Rede física perdida. Aguardando reconexão...")
             }
         }
     }
 
-    fun register() {
+    fun register(initialUpstream: Network? = null) {
         if (registered) return
+        upstream = initialUpstream
         runCatching {
             connectivityManager.requestNetwork(request, callback)
             registered = true
@@ -74,29 +81,63 @@ class NetworkHandoverMonitor(
         }
     }
 
-    private fun scheduleHandover() {
+    private fun scheduleHandover(network: Network) {
         handoverJob?.cancel()
         handoverJob = scope.launch(Dispatchers.IO) {
             try {
                 delay(HANDOVER_DEBOUNCE_MS)
-                onHandover()
+                onHandover(network)
             } catch (e: CancellationException) {
                 throw e
             }
         }
     }
 
-    private fun updateLabel(network: Network) {
+    private fun updateStatus(network: Network) {
         val caps = connectivityManager.getNetworkCapabilities(network)
-        onNetworkLabelChanged(describeCapabilities(caps))
+        onNetworkStatusChanged(describeCapabilities(caps), detectWarning(caps))
     }
 
     companion object {
         private const val HANDOVER_DEBOUNCE_MS = 1000L
 
+        /**
+         * Returns the best active non-VPN physical network (Wi-Fi, Cellular, Ethernet).
+         * Prefers validated networks, falling back to any non-VPN internet network.
+         */
+        @Suppress("DEPRECATION")
+        fun findPhysicalNetwork(cm: ConnectivityManager): Network? {
+            val active = cm.activeNetwork
+            if (active != null) {
+                val activeCaps = cm.getNetworkCapabilities(active)
+                if (activeCaps != null && !activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    return active
+                }
+            }
+
+            var fallback: Network? = null
+            for (net in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(net) ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                    return net
+                }
+                if (fallback == null) {
+                    fallback = net
+                }
+            }
+            return fallback
+        }
+
         fun currentNetworkLabel(cm: ConnectivityManager): String {
-            val active = cm.activeNetwork ?: return "Sem rede"
-            return describeCapabilities(cm.getNetworkCapabilities(active))
+            val net = findPhysicalNetwork(cm) ?: cm.activeNetwork ?: return "Sem rede"
+            return describeCapabilities(cm.getNetworkCapabilities(net))
+        }
+
+        fun currentNetworkWarning(cm: ConnectivityManager): String? {
+            val net = findPhysicalNetwork(cm) ?: return "Nenhuma rede física ativa (Wi-Fi ou Dados Móveis)."
+            return detectWarning(cm.getNetworkCapabilities(net))
         }
 
         fun describeCapabilities(caps: NetworkCapabilities?): String {
@@ -108,6 +149,19 @@ class NetworkHandoverMonitor(
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "Túnel VPN"
                 else -> "Rede Ativa"
             }
+        }
+
+        fun detectWarning(caps: NetworkCapabilities?): String? {
+            if (caps == null) return "Sem conectividade de rede."
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) {
+                return "Portal cativo detectado na rede (${describeCapabilities(caps)}). A operadora pode estar exigindo login ou bloqueando tráfego externo."
+            }
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            ) {
+                return "Rede ${describeCapabilities(caps)} sem internet validada pelo Android. Se a VPN não responder, verifique o plano/sinal ou teste no Wi-Fi."
+            }
+            return null
         }
     }
 }

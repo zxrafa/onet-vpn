@@ -111,7 +111,8 @@ import java.util.UUID
 fun ONetApp(
     onRequestConnect: () -> Unit,
     onRequestDisconnect: () -> Unit,
-    onRequestPing: () -> Unit
+    onRequestPing: () -> Unit,
+    onRequestDiagnostic: () -> Unit
 ) {
     val context = LocalContext.current
     val palette = LocalONetPalette.current
@@ -225,6 +226,7 @@ fun ONetApp(
                             copyToClipboard(context, "ONet Error", errText)
                             showMessage("Erro copiado")
                         },
+                        onRunDiagnostic = onRequestDiagnostic,
                         modifier = Modifier.weight(1f)
                     )
                 } else {
@@ -426,6 +428,60 @@ fun ONetApp(
             }
         )
     }
+
+    runtimeStats.diagnosticReport?.let { report ->
+        AlertDialog(
+            onDismissRequest = {
+                VpnStateHolder.updateStats { it.copy(diagnosticReport = null) }
+            },
+            containerColor = palette.glassSurfaceElevated,
+            shape = RoundedCornerShape(24.dp),
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.NetworkCheck,
+                    contentDescription = null,
+                    tint = palette.accent,
+                    modifier = Modifier.size(28.dp)
+                )
+            },
+            title = {
+                Text("Diagnóstico de Rede", color = palette.textPrimary)
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = report,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        color = palette.textPrimary
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        copyToClipboard(context, "ONet Diagnóstico", report)
+                        showMessage("Diagnóstico copiado")
+                    }
+                ) {
+                    Text("Copiar", color = palette.accent)
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        VpnStateHolder.updateStats { it.copy(diagnosticReport = null) }
+                    }
+                ) {
+                    Text("Fechar", color = palette.textSecondary)
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -441,6 +497,7 @@ private fun HomeScreen(
     onScanQr: () -> Unit,
     onValidateActive: () -> Unit,
     onCopyError: (String) -> Unit,
+    onRunDiagnostic: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalONetPalette.current
@@ -515,10 +572,41 @@ private fun HomeScreen(
                 icon = Icons.Rounded.Wifi
             )
             StatusPill(
-                label = "MTU ${selectedProfile.mtu} · ${if (selectedProfile.dualStackIpv6) "IPv4/IPv6" else "IPv4"}",
+                label = "${selectedProfile.transport.uppercase()} · MTU ${selectedProfile.mtu}",
                 dotColor = palette.connected,
                 icon = Icons.Rounded.Shield
             )
+        }
+
+        stats.networkWarning?.let { warning ->
+            Spacer(modifier = Modifier.height(10.dp))
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable(onClick = onRunDiagnostic),
+                shape = RoundedCornerShape(14.dp),
+                color = palette.connecting.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, palette.connecting.copy(alpha = 0.38f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ErrorOutline,
+                        contentDescription = null,
+                        tint = palette.connecting,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = warning,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.textPrimary
+                    )
+                }
+            }
         }
 
         Spacer(modifier = Modifier.height(18.dp))
@@ -573,12 +661,21 @@ private fun HomeScreen(
                 }
             }
         } else {
+            val isPingFailure = stats.lastEvent.startsWith("Ping falhou", ignoreCase = true)
             Text(
-                text = stats.lastEvent,
+                text = if (isPingFailure) "${stats.lastEvent} (toque para diagnóstico)" else stats.lastEvent,
                 style = MaterialTheme.typography.bodyMedium,
-                color = palette.textSecondary,
+                color = if (isPingFailure) palette.connecting else palette.textSecondary,
                 maxLines = 2,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                modifier = if (isPingFailure) {
+                    Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onRunDiagnostic)
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                } else {
+                    Modifier
+                }
             )
         }
 
@@ -673,7 +770,7 @@ private fun HomeScreen(
             ) {
                 QuickActionButton(
                     icon = Icons.Rounded.ContentPaste,
-                    label = "Colar vless://",
+                    label = "Colar",
                     onClick = onPasteLink,
                     modifier = Modifier.weight(1f)
                 )
@@ -687,6 +784,12 @@ private fun HomeScreen(
                     icon = Icons.Rounded.VerifiedUser,
                     label = "Validar",
                     onClick = onValidateActive,
+                    modifier = Modifier.weight(1f)
+                )
+                QuickActionButton(
+                    icon = if (stats.isRunningDiagnostic) Icons.Rounded.Refresh else Icons.Rounded.NetworkCheck,
+                    label = if (stats.isRunningDiagnostic) "Testando" else "Diagnóstico",
+                    onClick = onRunDiagnostic,
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -791,9 +894,11 @@ private fun SettingsScreen(
     var server by remember(profile.id) { mutableStateOf(profile.serverAddress) }
     var portText by remember(profile.id) { mutableStateOf(profile.port.toString()) }
     var uuid by remember(profile.id) { mutableStateOf(profile.uuid) }
+    var transport by remember(profile.id) { mutableStateOf(profile.transport.lowercase().ifBlank { "ws" }) }
     var wsPath by remember(profile.id) { mutableStateOf(profile.wsPath) }
     var sni by remember(profile.id) { mutableStateOf(profile.sni) }
     var tlsEnabled by remember(profile.id) { mutableStateOf(profile.tlsEnabled) }
+    var fingerprint by remember(profile.id) { mutableStateOf(profile.fingerprint.ifBlank { VpnProfile.DEFAULT_FINGERPRINT }) }
     var pinnedCertSha256 by remember(profile.id) { mutableStateOf(profile.pinnedPeerCertSha256) }
     var mtuText by remember(profile.id) { mutableStateOf(profile.mtu.toString()) }
     var primaryDns by remember(profile.id) { mutableStateOf(profile.primaryDns) }
@@ -801,22 +906,33 @@ private fun SettingsScreen(
     var dualStackIpv6 by remember(profile.id) { mutableStateOf(profile.dualStackIpv6) }
     var autoReconnect by remember(profile.id) { mutableStateOf(profile.autoReconnect) }
 
-    fun buildEditedProfile(): VpnProfile = profile.copy(
-        name = name.trim().ifBlank { "ONet Profile" },
-        serverAddress = server.trim(),
-        port = portText.toIntOrNull()?.coerceIn(1, 65535) ?: profile.port,
-        uuid = uuid.trim().lowercase(),
-        wsPath = wsPath.trim().let { if (it.startsWith("/")) it else "/$it" },
-        sni = sni.trim(),
-        tlsEnabled = tlsEnabled,
-        allowInsecure = false,
-        pinnedPeerCertSha256 = pinnedCertSha256.trim(),
-        mtu = mtuText.toIntOrNull()?.coerceIn(1200, 1500) ?: VpnProfile.DEFAULT_MTU,
-        primaryDns = primaryDns.trim().ifBlank { VpnProfile.DEFAULT_PRIMARY_DNS },
-        secondaryDns = secondaryDns.trim().ifBlank { VpnProfile.DEFAULT_SECONDARY_DNS },
-        dualStackIpv6 = dualStackIpv6,
-        autoReconnect = autoReconnect
-    )
+    fun buildEditedProfile(): VpnProfile {
+        val cleanServer = server.trim()
+        val updatedWsHost = if (profile.wsHost.isBlank() || profile.wsHost == profile.serverAddress) {
+            cleanServer
+        } else {
+            profile.wsHost
+        }
+        return profile.copy(
+            name = name.trim().ifBlank { "ONet Profile" },
+            serverAddress = cleanServer,
+            port = portText.toIntOrNull()?.coerceIn(1, 65535) ?: profile.port,
+            uuid = uuid.trim().lowercase(),
+            transport = transport,
+            wsPath = wsPath.trim().let { if (it.startsWith("/")) it else "/$it" },
+            wsHost = updatedWsHost,
+            sni = sni.trim(),
+            tlsEnabled = tlsEnabled,
+            allowInsecure = false,
+            fingerprint = fingerprint.trim(),
+            pinnedPeerCertSha256 = pinnedCertSha256.trim(),
+            mtu = mtuText.toIntOrNull()?.coerceIn(1200, 1500) ?: VpnProfile.DEFAULT_MTU,
+            primaryDns = primaryDns.trim().ifBlank { VpnProfile.DEFAULT_PRIMARY_DNS },
+            secondaryDns = secondaryDns.trim().ifBlank { VpnProfile.DEFAULT_SECONDARY_DNS },
+            dualStackIpv6 = dualStackIpv6,
+            autoReconnect = autoReconnect
+        )
+    }
 
     Column(
         modifier = modifier
@@ -897,11 +1013,32 @@ private fun SettingsScreen(
             )
             Spacer(modifier = Modifier.height(10.dp))
 
+            Text("Transporte", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("xhttp" to "XHTTP H2", "ws" to "WebSocket", "tcp" to "TCP").forEach { (key, label) ->
+                    FilterChip(
+                        selected = transport == key,
+                        onClick = {
+                            if (key == "xhttp" && wsPath == "/ws") wsPath = "/xhttp"
+                            if (key == "ws" && wsPath == "/xhttp") wsPath = "/ws"
+                            transport = key
+                        },
+                        label = { Text(label) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = palette.accent.copy(alpha = 0.14f),
+                            selectedLabelColor = palette.accent
+                        )
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
                     value = wsPath,
                     onValueChange = { wsPath = it },
-                    label = { Text("Path WS") },
+                    label = { Text(if (transport == "xhttp") "Path XHTTP" else "Path WS") },
                     modifier = Modifier.weight(1f),
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
@@ -930,6 +1067,22 @@ private fun SettingsScreen(
             )
             if (tlsEnabled) {
                 Spacer(modifier = Modifier.height(6.dp))
+                Text("Fingerprint TLS (uTLS)", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("ios" to "iOS (517B)", "edge" to "Edge", "chrome" to "Chrome").forEach { (fpKey, fpLabel) ->
+                        FilterChip(
+                            selected = fingerprint.equals(fpKey, ignoreCase = true),
+                            onClick = { fingerprint = fpKey },
+                            label = { Text(fpLabel) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = palette.accent.copy(alpha = 0.14f),
+                                selectedLabelColor = palette.accent
+                            )
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
                 OutlinedTextField(
                     value = pinnedCertSha256,
                     onValueChange = { pinnedCertSha256 = it },

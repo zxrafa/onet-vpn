@@ -68,4 +68,21 @@ class VlessUriParserTest {
         val badPort = VlessUriParser.validate("vless://4ad08bb6-4f7a-4553-a085-a91b19e63a25@example.com:70000?type=ws")
         assertFalse(badPort.isValid)
     }
+
+    @Test
+    fun parsesAndSerializesXhttpLink() {
+        val uri = "vless://4ad08bb6-4f7a-4553-a085-a91b19e63a25@onet-vpn.acq.lat:443" +
+            "?encryption=none&security=tls&type=xhttp&path=%2Fxhttp&sni=onet-vpn.acq.lat&host=onet-vpn.acq.lat&fp=ios#ONet-XHTTP"
+
+        val parsed = VlessUriParser.parse(uri).getOrThrow()
+        assertEquals("xhttp", parsed.transport)
+        assertEquals("/xhttp", parsed.wsPath)
+        assertEquals("onet-vpn.acq.lat", parsed.wsHost)
+        assertEquals("ios", parsed.fingerprint)
+
+        val serialized = VlessUriParser.toUri(parsed)
+        assertTrue(serialized.contains("type=xhttp"))
+        assertTrue(serialized.contains("path=%2Fxhttp"))
+        assertTrue(serialized.contains("host=onet-vpn.acq.lat"))
+    }
 }

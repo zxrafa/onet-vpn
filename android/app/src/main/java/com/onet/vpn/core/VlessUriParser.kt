@@ -56,11 +56,12 @@ object VlessUriParser {
         }
 
         val tlsEnabled = security != "none"
-        val rawPath = params["path"]?.takeIf { it.isNotBlank() } ?: "/ws"
+        val defaultPath = if (transport == "xhttp") "/xhttp" else "/ws"
+        val rawPath = params["path"]?.takeIf { it.isNotBlank() } ?: defaultPath
         val wsPath = if (rawPath.startsWith("/")) rawPath else "/$rawPath"
         val wsHost = params["host"].orEmpty().trim()
         val sni = params["sni"].orEmpty().trim()
-        val fingerprint = params["fp"]?.trim()?.takeIf { it.isNotBlank() } ?: "chrome"
+        val fingerprint = params["fp"]?.trim()?.takeIf { it.isNotBlank() } ?: VpnProfile.DEFAULT_FINGERPRINT
         val flow = params["flow"].orEmpty().trim()
         val allowInsecureRaw = params["allowInsecure"]?.lowercase()
         val allowInsecure = when (allowInsecureRaw) {
@@ -152,7 +153,9 @@ object VlessUriParser {
             "type=${encode(profile.transport)}"
         )
 
-        if (profile.transport.equals("ws", ignoreCase = true)) {
+        if (profile.transport.equals("ws", ignoreCase = true) ||
+            profile.transport.equals("xhttp", ignoreCase = true)
+        ) {
             val normalizedPath = if (profile.wsPath.startsWith("/")) profile.wsPath else "/${profile.wsPath}"
             queryParts += "path=${encode(normalizedPath)}"
             if (profile.wsHost.isNotBlank()) {

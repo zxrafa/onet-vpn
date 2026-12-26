@@ -8,10 +8,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.provider.Settings
+import android.system.OsConstants
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.onet.vpn.MainActivity
@@ -35,9 +38,17 @@ import kotlinx.coroutines.sync.withLock
 import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
+import libv2ray.ProcessFinder
+import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URL
+import java.net.URLEncoder
 import java.util.concurrent.atomic.AtomicBoolean
 
 class ONetVpnService : VpnService() {
@@ -47,11 +58,15 @@ class ONetVpnService : VpnService() {
     private val coreInitialized = AtomicBoolean(false)
 
     private var coreController: CoreController? = null
+    private var processFinder: XrayProcessFinder? = null
     private var vpnInterface: ParcelFileDescriptor? = null
     private var activeProfile: VpnProfile? = null
     private var networkMonitor: NetworkHandoverMonitor? = null
     private var statsJob: Job? = null
     private var isTunnelRunning = false
+
+    private val errorLogFile: File
+        get() = File(filesDir, XRAY_ERROR_LOG_NAME)
 
     private val coreCallback = object : CoreCallbackHandler {
         override fun startup(): Long {
@@ -74,6 +89,34 @@ class ONetVpnService : VpnService() {
         }
     }
 
+    private class XrayProcessFinder(context: Context) : ProcessFinder {
+        private val cm: ConnectivityManager? = context.getSystemService(ConnectivityManager::class.java)
+
+        override fun findProcessByConnection(
+            network: String?,
+            srcIP: String?,
+            srcPort: Long,
+            destIP: String?,
+            destPort: Long
+        ): Long {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return -1L
+            val manager = cm ?: return -1L
+            if (srcIP.isNullOrBlank() || destIP.isNullOrBlank() || destPort == 0L) return -1L
+            val proto = when (network) {
+                "tcp" -> OsConstants.IPPROTO_TCP
+                "udp" -> OsConstants.IPPROTO_UDP
+                else -> return -1L
+            }
+            return runCatching {
+                manager.getConnectionOwnerUid(
+                    proto,
+                    InetSocketAddress(srcIP, srcPort.toInt()),
+                    InetSocketAddress(destIP, destPort.toInt())
+                ).toLong()
+            }.getOrDefault(-1L)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel()
@@ -81,7 +124,10 @@ class ONetVpnService : VpnService() {
         val cm = getSystemService(ConnectivityManager::class.java)
         if (cm != null) {
             VpnStateHolder.updateStats {
-                it.copy(activeNetworkLabel = NetworkHandoverMonitor.currentNetworkLabel(cm))
+                it.copy(
+                    activeNetworkLabel = NetworkHandoverMonitor.currentNetworkLabel(cm),
+                    networkWarning = NetworkHandoverMonitor.currentNetworkWarning(cm)
+                )
             }
         }
     }
@@ -99,6 +145,11 @@ class ONetVpnService : VpnService() {
 
             ACTION_MEASURE_PING -> {
                 serviceScope.launch { measurePingInternal() }
+                return if (isTunnelRunning) START_STICKY else START_NOT_STICKY
+            }
+
+            ACTION_RUN_DIAGNOSTIC -> {
+                serviceScope.launch { runDiagnosticInternal() }
                 return if (isTunnelRunning) START_STICKY else START_NOT_STICKY
             }
 
@@ -156,6 +207,20 @@ class ONetVpnService : VpnService() {
         }
     }
 
+    private fun ensureController(): CoreController {
+        val existing = coreController
+        if (existing != null) return existing
+        return Libv2ray.newCoreController(coreCallback).also { controller ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val finder = processFinder ?: XrayProcessFinder(applicationContext).also {
+                    processFinder = it
+                }
+                runCatching { controller.registerProcessFinder(finder) }
+            }
+            coreController = controller
+        }
+    }
+
     private suspend fun connectInternal(isReconnect: Boolean) {
         lifecycleMutex.withLock {
             if (prepare(this@ONetVpnService) != null) {
@@ -170,7 +235,7 @@ class ONetVpnService : VpnService() {
 
             VpnStateHolder.setState(
                 if (isReconnect) VpnState.Reconnecting else VpnState.Connecting,
-                if (isReconnect) "Reconectando túnel na nova rede..." else "Iniciando ${profile.name}..."
+                if (isReconnect) "Reconectando túnel na nova rede..." else "Resolvendo servidor ${profile.serverAddress}..."
             )
             updateNotification(
                 if (isReconnect) "Reconectando..." else "Conectando...",
@@ -181,10 +246,25 @@ class ONetVpnService : VpnService() {
             stopCoreAndTunLocked()
 
             initCoreEnvIfNeeded()
-            if (coreController == null) {
-                coreController = Libv2ray.newCoreController(coreCallback)
+            val controller = ensureController()
+
+            // 1. Discover physical network & resolve server IPs BEFORE establishing TUN
+            val cm = getSystemService(ConnectivityManager::class.java)
+            val physicalNetwork = cm?.let { NetworkHandoverMonitor.findPhysicalNetwork(it) }
+            if (cm != null) {
+                val caps = physicalNetwork?.let { cm.getNetworkCapabilities(it) }
+                VpnStateHolder.updateStats {
+                    it.copy(
+                        activeNetworkLabel = NetworkHandoverMonitor.describeCapabilities(caps),
+                        networkWarning = NetworkHandoverMonitor.detectWarning(caps)
+                    )
+                }
             }
 
+            val resolved = resolveServerIps(profile.serverAddress, profile.dualStackIpv6, physicalNetwork)
+            Log.i(TAG, "Resolved ${profile.serverAddress} via ${resolved.source} -> ${resolved.ips}")
+
+            // 2. Establish TUN interface
             val tunFd = try {
                 establishTunInterface(profile)
             } catch (e: Exception) {
@@ -198,22 +278,28 @@ class ONetVpnService : VpnService() {
             }
 
             if (tunFd == null) {
-                VpnStateHolder.setState(VpnState.Error("Sistema recusou criar a interface tun0."))
+                VpnStateHolder.setState(VpnState.Error("Sistema recusou criar a interface TUN."))
                 stopForegroundCompat()
                 stopSelf()
                 return
             }
             vpnInterface = tunFd
 
-            val resolvedIps = resolveServerIps(profile.serverAddress, profile.dualStackIpv6)
-            Log.i(TAG, "Resolved ${profile.serverAddress} -> $resolvedIps")
+            // 3. Bind underlying physical network immediately BEFORE starting Xray core
+            if (physicalNetwork != null) {
+                runCatching { setUnderlyingNetworks(arrayOf(physicalNetwork)) }
+            }
+
+            // 4. Prepare fresh error log & start Xray core loop
+            resetErrorLog()
             val xrayConfig = XrayConfigBuilder.buildClientConfig(
                 profile = profile,
                 includeTunInbound = true,
-                resolvedServerIps = resolvedIps
+                resolvedServerIps = resolved.ips,
+                errorLogPath = errorLogFile.absolutePath
             )
             try {
-                coreController?.startLoop(xrayConfig, tunFd.fd)
+                controller.startLoop(xrayConfig, tunFd.fd)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to start Xray core loop", e)
                 stopCoreAndTunLocked()
@@ -225,7 +311,7 @@ class ONetVpnService : VpnService() {
                 return
             }
 
-            if (coreController?.isRunning != true) {
+            if (!controller.isRunning) {
                 stopCoreAndTunLocked()
                 VpnStateHolder.setState(VpnState.Error("O núcleo Xray não permaneceu ativo."))
                 stopForegroundCompat()
@@ -245,23 +331,73 @@ class ONetVpnService : VpnService() {
                     downlinkBytes = if (isReconnect) it.downlinkBytes else 0L
                 )
             }
+            val transportLabel = profile.transport.uppercase()
             VpnStateHolder.setState(
                 VpnState.Connected,
-                "Conectado · MTU ${profile.mtu} · ${if (profile.dualStackIpv6) "IPv4/IPv6" else "IPv4"}"
+                "Conectado · $transportLabel · MTU ${profile.mtu} · ${if (profile.dualStackIpv6) "IPv4/IPv6" else "IPv4"}"
             )
             updateNotification(
                 "ONet VPN conectada",
                 "${profile.name} · ${profile.serverAddress}:${profile.port}"
             )
 
-            if (profile.autoReconnect) {
-                registerNetworkMonitor()
-            } else {
-                unregisterNetworkMonitor()
+            // Always monitor physical network so underlyingNetworks stays fresh; handover reloads only if autoReconnect=true
+            registerNetworkMonitor(initialNetwork = physicalNetwork)
+            startStatsLoop()
+            serviceScope.launch {
+                delay(350L)
+                measurePingInternal()
+            }
+        }
+    }
+
+    /**
+     * Reloads Xray core in place when the upstream network switches (e.g. Wi-Fi <-> 5G),
+     * keeping the existing TUN descriptor alive for seamless handover like v2rayNG.
+     */
+    private suspend fun reloadCoreInPlace(newNetwork: Network) {
+        lifecycleMutex.withLock {
+            if (!isTunnelRunning) return
+            val profile = activeProfile ?: return
+            val tunFd = vpnInterface
+            if (tunFd == null) {
+                serviceScope.launch { connectInternal(isReconnect = true) }
+                return
             }
 
-            startStatsLoop()
-            serviceScope.launch { measurePingInternal() }
+            VpnStateHolder.setState(VpnState.Reconnecting, "Atualizando rota na nova rede...")
+            runCatching { setUnderlyingNetworks(arrayOf(newNetwork)) }
+
+            val resolved = resolveServerIps(profile.serverAddress, profile.dualStackIpv6, newNetwork)
+            Log.i(TAG, "Handover resolved ${profile.serverAddress} via ${resolved.source} -> ${resolved.ips}")
+
+            val controller = ensureController()
+            runCatching { controller.stopLoop() }
+
+            resetErrorLog()
+            val xrayConfig = XrayConfigBuilder.buildClientConfig(
+                profile = profile,
+                includeTunInbound = true,
+                resolvedServerIps = resolved.ips,
+                errorLogPath = errorLogFile.absolutePath
+            )
+            try {
+                controller.startLoop(xrayConfig, tunFd.fd)
+                if (!controller.isRunning) {
+                    throw IllegalStateException("Core stopped after handover")
+                }
+                VpnStateHolder.setState(
+                    VpnState.Connected,
+                    "Reconectado · ${profile.transport.uppercase()} · MTU ${profile.mtu}"
+                )
+                serviceScope.launch {
+                    delay(350L)
+                    measurePingInternal()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "In-place handover reload failed; falling back to full reconnect", e)
+                serviceScope.launch { connectInternal(isReconnect = true) }
+            }
         }
     }
 
@@ -292,12 +428,18 @@ class ONetVpnService : VpnService() {
             .setSession("ONet VPN")
             .setMtu(profile.mtu.coerceIn(1200, 1500))
             .addAddress(VPN_IPV4_ADDRESS, 30)
-            .addRoute("0.0.0.0", 0)
 
-        // Explicit Dual-Stack IPv4 + IPv6 support for TIM 4G/5G
+        // Route all public IPv4 ranges while bypassing private/LAN/carrier-local subnets (v2rayNG ROUTED_IP_LIST)
+        for (cidr in ROUTED_IPV4_LIST) {
+            val parts = cidr.split('/')
+            builder.addRoute(parts[0], parts[1].toInt())
+        }
+
+        // Explicit Dual-Stack IPv4 + IPv6 support for TIM 4G/5G (bypassing fe80::/10 link-local)
         if (profile.dualStackIpv6) {
             builder.addAddress(VPN_IPV6_ADDRESS, 126)
-            builder.addRoute("::", 0)
+            builder.addRoute("2000::", 3)
+            builder.addRoute("fc00::", 18)
         }
 
         // DNS configuration with fallback defaults
@@ -341,7 +483,7 @@ class ONetVpnService : VpnService() {
             (value.contains(":") || value.matches(IPV4_REGEX))
     }.getOrDefault(false)
 
-    private fun registerNetworkMonitor() {
+    private fun registerNetworkMonitor(initialNetwork: Network? = null) {
         if (networkMonitor != null) return
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         networkMonitor = NetworkHandoverMonitor(
@@ -350,17 +492,19 @@ class ONetVpnService : VpnService() {
             onUnderlyingNetworksChanged = { networks ->
                 runCatching { setUnderlyingNetworks(networks) }
             },
-            onNetworkLabelChanged = { label ->
-                VpnStateHolder.updateStats { it.copy(activeNetworkLabel = label) }
+            onNetworkStatusChanged = { label, warning ->
+                VpnStateHolder.updateStats {
+                    it.copy(activeNetworkLabel = label, networkWarning = warning)
+                }
             },
-            onHandover = {
+            onHandover = { newNetwork ->
                 if (isTunnelRunning && activeProfile?.autoReconnect == true) {
                     serviceScope.launch {
-                        connectInternal(isReconnect = true)
+                        reloadCoreInPlace(newNetwork)
                     }
                 }
             }
-        ).also { it.register() }
+        ).also { it.register(initialNetwork) }
     }
 
     private fun unregisterNetworkMonitor() {
@@ -401,27 +545,103 @@ class ONetVpnService : VpnService() {
         }
     }
 
-    private fun resolveServerIps(host: String, dualStackIpv6: Boolean): List<String> {
+    private data class ResolvedResult(
+        val ips: List<String>,
+        val source: String
+    )
+
+    private fun resolveServerIps(
+        host: String,
+        dualStackIpv6: Boolean,
+        physicalNetwork: Network?
+    ): ResolvedResult {
         val cleanHost = host.trim().removePrefix("[").removeSuffix("]")
         if (cleanHost.isEmpty() || XrayConfigBuilder.isIpLiteral(cleanHost)) {
-            return emptyList()
+            return ResolvedResult(emptyList(), "ip-literal")
         }
-        return runCatching {
-            val addresses = InetAddress.getAllByName(cleanHost)
-            val ipv4 = mutableListOf<String>()
-            val ipv6 = mutableListOf<String>()
-            for (addr in addresses) {
-                val ip = addr.hostAddress?.substringBefore('%')?.trim().orEmpty()
-                if (ip.isEmpty()) continue
-                when {
-                    addr is Inet4Address -> ipv4 += ip
-                    addr is Inet6Address && dualStackIpv6 -> ipv6 += ip
+
+        // Tier 1: Resolve explicitly on the physical non-VPN network
+        if (physicalNetwork != null) {
+            val netIps = runCatching {
+                extractOrderedIps(physicalNetwork.getAllByName(cleanHost), dualStackIpv6)
+            }.getOrDefault(emptyList())
+            if (netIps.isNotEmpty()) {
+                return ResolvedResult(netIps, "network-dns")
+            }
+        }
+
+        // Tier 2: System default resolver
+        val sysIps = runCatching {
+            extractOrderedIps(InetAddress.getAllByName(cleanHost), dualStackIpv6)
+        }.getOrDefault(emptyList())
+        if (sysIps.isNotEmpty()) {
+            return ResolvedResult(sysIps, "system-dns")
+        }
+
+        // Tier 3: Direct DoH JSON lookup over physical network (Cloudflare 1.1.1.1 / Google 8.8.8.8)
+        val dohIps = resolveViaDoh(cleanHost, dualStackIpv6, physicalNetwork)
+        if (dohIps.isNotEmpty()) {
+            return ResolvedResult(dohIps, "doh-fallback")
+        }
+
+        return ResolvedResult(emptyList(), "failed")
+    }
+
+    private fun extractOrderedIps(addresses: Array<InetAddress>, dualStackIpv6: Boolean): List<String> {
+        val ipv4 = mutableListOf<String>()
+        val ipv6 = mutableListOf<String>()
+        for (addr in addresses) {
+            val ip = addr.hostAddress?.substringBefore('%')?.trim().orEmpty()
+            if (ip.isEmpty()) continue
+            when {
+                addr is Inet4Address -> ipv4 += ip
+                addr is Inet6Address && dualStackIpv6 -> ipv6 += ip
+            }
+        }
+        return (ipv4 + ipv6).distinct()
+    }
+
+    private fun resolveViaDoh(
+        host: String,
+        dualStackIpv6: Boolean,
+        network: Network?
+    ): List<String> {
+        val encoded = runCatching { URLEncoder.encode(host, "UTF-8") }.getOrDefault(host)
+        val endpoints = listOf(
+            "https://1.1.1.1/dns-query?name=$encoded&type=",
+            "https://8.8.8.8/resolve?name=$encoded&type="
+        )
+        val recordTypes = if (dualStackIpv6) listOf("A", "AAAA") else listOf("A")
+        val collected = mutableListOf<String>()
+
+        for (base in endpoints) {
+            for (type in recordTypes) {
+                runCatching {
+                    val url = URL(base + type)
+                    val conn = (network?.openConnection(url) ?: url.openConnection()) as HttpURLConnection
+                    conn.connectTimeout = 3500
+                    conn.readTimeout = 3500
+                    conn.setRequestProperty("Accept", "application/dns-json")
+                    conn.instanceFollowRedirects = false
+                    try {
+                        if (conn.responseCode == 200) {
+                            val body = conn.inputStream.bufferedReader().use { it.readText() }
+                            val answers = JSONObject(body).optJSONArray("Answer") ?: return@runCatching
+                            for (i in 0 until answers.length()) {
+                                val data = answers.getJSONObject(i).optString("data").trim()
+                                if (XrayConfigBuilder.isIpLiteral(data)) {
+                                    collected += data
+                                }
+                            }
+                        }
+                    } finally {
+                        conn.disconnect()
+                    }
                 }
             }
-            (ipv4 + ipv6).distinct()
-        }.onFailure { err ->
-            Log.w(TAG, "Failed to resolve server domain $cleanHost", err)
-        }.getOrDefault(emptyList())
+            if (collected.isNotEmpty()) break
+        }
+        return collected.distinct()
     }
 
     private suspend fun measurePingInternal() {
@@ -434,11 +654,13 @@ class ONetVpnService : VpnService() {
             } else {
                 initCoreEnvIfNeeded()
                 val profile = ProfileRepository(applicationContext).getSelectedProfile()
-                val resolvedIps = resolveServerIps(profile.serverAddress, profile.dualStackIpv6)
+                val cm = getSystemService(ConnectivityManager::class.java)
+                val physicalNet = cm?.let { NetworkHandoverMonitor.findPhysicalNetwork(it) }
+                val resolved = resolveServerIps(profile.serverAddress, profile.dualStackIpv6, physicalNet)
                 val config = XrayConfigBuilder.buildClientConfig(
                     profile = profile,
                     includeTunInbound = false,
-                    resolvedServerIps = resolvedIps
+                    resolvedServerIps = resolved.ips
                 )
                 Libv2ray.measureOutboundDelay(config, PING_TEST_URL)
             }
@@ -446,7 +668,7 @@ class ONetVpnService : VpnService() {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "Ping test failed", e)
-            pingError = e.message?.take(120) ?: e.javaClass.simpleName
+            pingError = e.message?.take(140) ?: e.javaClass.simpleName
             -1L
         }
 
@@ -462,6 +684,135 @@ class ONetVpnService : VpnService() {
             )
         }
     }
+
+    private suspend fun runDiagnosticInternal() {
+        VpnStateHolder.updateStats { it.copy(isRunningDiagnostic = true) }
+        val sb = StringBuilder()
+        val profile = ProfileRepository(applicationContext).getSelectedProfile()
+        val cm = getSystemService(ConnectivityManager::class.java)
+        val physicalNet = cm?.let { NetworkHandoverMonitor.findPhysicalNetwork(it) }
+
+        sb.appendLine("ONet VPN · Diagnóstico de Rede")
+        sb.appendLine("Perfil: ${profile.name}")
+        sb.appendLine("Servidor: ${profile.serverAddress}:${profile.port} (${profile.transport.uppercase()} ${if (profile.tlsEnabled) "TLS" else "Plain"} · fp=${profile.fingerprint.ifBlank { "none" }})")
+        sb.appendLine("Túnel ativo: ${if (isTunnelRunning) "SIM" else "NÃO"}")
+        sb.appendLine()
+
+        // 1. Physical network status
+        if (cm == null || physicalNet == null) {
+            sb.appendLine("[1] Rede física: NENHUMA REDE ATIVA")
+        } else {
+            val caps = cm.getNetworkCapabilities(physicalNet)
+            val label = NetworkHandoverMonitor.describeCapabilities(caps)
+            val validated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+            val captive = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) == true
+            val linkProps = cm.getLinkProperties(physicalNet)
+            val hasV4 = linkProps?.linkAddresses?.any { it.address is Inet4Address } == true
+            val hasV6 = linkProps?.linkAddresses?.any { it.address is Inet6Address } == true
+            sb.appendLine("[1] Rede física: $label (${if (hasV4) "IPv4" else "-"}/${if (hasV6) "IPv6" else "-"})")
+            sb.appendLine("    Internet validada: ${if (validated) "SIM" else "NÃO"} | Portal cativo: ${if (captive) "SIM (BLOQUEIO/LOGIN OPERADORA!)" else "NÃO"}")
+            if (captive) {
+                sb.appendLine("    ⚠ A operadora ativou portal cativo (ícone '?' no sinal). Sem acesso liberado à rede, o servidor não recebe pacotes.")
+            }
+        }
+
+        // 2. DNS resolution
+        val resolved = resolveServerIps(profile.serverAddress, profile.dualStackIpv6, physicalNet)
+        sb.appendLine("[2] DNS (${resolved.source}): ${if (resolved.ips.isEmpty()) "FALHOU (0 IPs)" else resolved.ips.joinToString(", ")}")
+
+        // 3. Direct reachability to server (bypasses VPN because our app is disallowed)
+        val directResult = testDirectServerReachability(profile, physicalNet)
+        sb.appendLine("[3] Acesso direto ao servidor: $directResult")
+
+        // 4. VLESS tunnel probe
+        val tunnelResult = try {
+            val ms = if (isTunnelRunning && coreController?.isRunning == true) {
+                coreController!!.measureDelay(PING_TEST_URL)
+            } else {
+                initCoreEnvIfNeeded()
+                val cfg = XrayConfigBuilder.buildClientConfig(
+                    profile = profile,
+                    includeTunInbound = false,
+                    resolvedServerIps = resolved.ips
+                )
+                Libv2ray.measureOutboundDelay(cfg, PING_TEST_URL)
+            }
+            if (ms > 0L) "OK (${ms} ms via Google 204)" else "Sem resposta ($ms)"
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            "FALHOU: ${e.message ?: e.javaClass.simpleName}"
+        }
+        sb.appendLine("[4] Túnel VLESS: $tunnelResult")
+
+        // 5. Recent Xray core errors
+        val logTail = readErrorLogTail(12)
+        if (logTail.isNotBlank()) {
+            sb.appendLine()
+            sb.appendLine("[5] Últimos logs Xray:")
+            sb.appendLine(logTail)
+        }
+
+        VpnStateHolder.updateStats {
+            it.copy(
+                isRunningDiagnostic = false,
+                diagnosticReport = sb.toString().trim()
+            )
+        }
+    }
+
+    private fun testDirectServerReachability(profile: VpnProfile, network: Network?): String {
+        val host = profile.serverAddress.trim()
+        val port = profile.port
+        val start = System.currentTimeMillis()
+
+        if (profile.tlsEnabled) {
+            return runCatching {
+                val url = URL("https://$host:$port/health")
+                val conn = (network?.openConnection(url) ?: url.openConnection()) as HttpURLConnection
+                conn.connectTimeout = 5000
+                conn.readTimeout = 5000
+                conn.instanceFollowRedirects = false
+                try {
+                    val code = conn.responseCode
+                    val ms = System.currentTimeMillis() - start
+                    val loc = conn.getHeaderField("Location")
+                    if (code in 300..399 && !loc.isNullOrBlank()) {
+                        "HTTP $code em ${ms}ms -> REDIRECIONADO (Portal Cativo?): $loc"
+                    } else {
+                        "HTTP $code em ${ms}ms (servidor alcançável!)"
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            }.getOrElse { err ->
+                val ms = System.currentTimeMillis() - start
+                "FALHOU em ${ms}ms: ${err.javaClass.simpleName}: ${err.message}"
+            }
+        }
+
+        return runCatching {
+            val socket = network?.socketFactory?.createSocket() ?: Socket()
+            socket.use { s ->
+                s.connect(InetSocketAddress(host, port), 5000)
+            }
+            "TCP conectado em ${System.currentTimeMillis() - start}ms"
+        }.getOrElse { err ->
+            "FALHOU TCP: ${err.javaClass.simpleName}: ${err.message}"
+        }
+    }
+
+    private fun resetErrorLog() {
+        runCatching {
+            errorLogFile.writeText("")
+        }
+    }
+
+    private fun readErrorLogTail(maxLines: Int): String = runCatching {
+        if (!errorLogFile.exists()) return ""
+        val lines = errorLogFile.readLines().filter { it.isNotBlank() }
+        if (lines.isEmpty()) "" else lines.takeLast(maxLines).joinToString("\n")
+    }.getOrDefault("")
 
     private fun ensureNotificationChannel() {
         val manager = getSystemService(NotificationManager::class.java) ?: return
@@ -531,14 +882,51 @@ class ONetVpnService : VpnService() {
         private const val TAG = "ONetVpnService"
         private const val CHANNEL_ID = "onet_vpn_status"
         private const val NOTIFICATION_ID = 1001
+        private const val XRAY_ERROR_LOG_NAME = "xray-error.log"
         private const val VPN_IPV4_ADDRESS = "10.10.14.1"
-        private const val VPN_IPV6_ADDRESS = "fc00::1"
+        private const val VPN_IPV6_ADDRESS = "fc00::10:10:14:1"
         private const val PING_TEST_URL = "https://www.google.com/generate_204"
         private val IPV4_REGEX = Regex("^(\\d{1,3}\\.){3}\\d{1,3}$")
+
+        // Public IPv4 route table bypassing LAN/private subnets (10/8, 172.16/12, 192.168/16, 169.254/16, 224/4)
+        private val ROUTED_IPV4_LIST = listOf(
+            "0.0.0.0/5",
+            "8.0.0.0/7",
+            "11.0.0.0/8",
+            "12.0.0.0/6",
+            "16.0.0.0/4",
+            "32.0.0.0/3",
+            "64.0.0.0/2",
+            "128.0.0.0/3",
+            "160.0.0.0/5",
+            "168.0.0.0/6",
+            "172.0.0.0/12",
+            "172.32.0.0/11",
+            "172.64.0.0/10",
+            "172.128.0.0/9",
+            "173.0.0.0/8",
+            "174.0.0.0/7",
+            "176.0.0.0/4",
+            "192.0.0.0/9",
+            "192.128.0.0/11",
+            "192.160.0.0/13",
+            "192.169.0.0/16",
+            "192.170.0.0/15",
+            "192.172.0.0/14",
+            "192.176.0.0/12",
+            "192.192.0.0/10",
+            "193.0.0.0/8",
+            "194.0.0.0/7",
+            "196.0.0.0/6",
+            "200.0.0.0/5",
+            "208.0.0.0/4",
+            "240.0.0.0/4"
+        )
 
         const val ACTION_CONNECT = "com.onet.vpn.action.CONNECT"
         const val ACTION_DISCONNECT = "com.onet.vpn.action.DISCONNECT"
         const val ACTION_MEASURE_PING = "com.onet.vpn.action.MEASURE_PING"
+        const val ACTION_RUN_DIAGNOSTIC = "com.onet.vpn.action.RUN_DIAGNOSTIC"
 
         fun start(context: Context) {
             val intent = Intent(context, ONetVpnService::class.java).apply {
@@ -561,6 +949,13 @@ class ONetVpnService : VpnService() {
         fun measurePing(context: Context) {
             val intent = Intent(context, ONetVpnService::class.java).apply {
                 action = ACTION_MEASURE_PING
+            }
+            context.startService(intent)
+        }
+
+        fun runDiagnostic(context: Context) {
+            val intent = Intent(context, ONetVpnService::class.java).apply {
+                action = ACTION_RUN_DIAGNOSTIC
             }
             context.startService(intent)
         }
