@@ -3,9 +3,17 @@ package com.onet.vpn.core
 import com.onet.vpn.model.VpnProfile
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
+import java.util.Base64
 
 object XrayConfigBuilder {
     const val DEFAULT_SOCKS_PORT = 10808
+
+    fun deriveXudpBaseKey(seed: String): String {
+        val material = seed.ifBlank { "onet-vpn-default-key" }.toByteArray(Charsets.UTF_8)
+        val digest = MessageDigest.getInstance("SHA-256").digest(material)
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+    }
 
     fun buildClientConfig(profile: VpnProfile, includeTunInbound: Boolean = true): String {
         val root = JSONObject()

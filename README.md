@@ -4,7 +4,7 @@ Cliente Android nativo (**Kotlin + Jetpack Compose + Material 3 + Xray-core**) o
 
 ## Download Direto do APK (Android)
 
-- **[Baixar ONet-VPN-v1.0.0-debug.apk (50 MB)](https://github.com/zxrafa/onet-vpn/raw/v1.0.0/releases/ONet-VPN-v1.0.0-debug.apk)**
+- **[Baixar ONet-VPN-v1.0.1-debug.apk (50 MB)](https://github.com/zxrafa/onet-vpn/raw/v1.0.1/releases/ONet-VPN-v1.0.1-debug.apk)**
   - ABIs: `arm64-v8a` (Samsung Galaxy A36 5G) e `armeabi-v7a`
   - Núcleo embutido: `AndroidLibXrayLite v26.12.11`
   - Padrões para TIM 4G/5G: `MTU 1400`, Dual-Stack `IPv4 + IPv6`, DNS `1.1.1.1` / `8.8.8.8`, reconexão automática `Wi-Fi ↔ Dados Móveis`.

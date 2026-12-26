@@ -130,7 +130,9 @@ class ONetVpnService : VpnService() {
         runCatching { vpnInterface?.close() }
         vpnInterface = null
         isTunnelRunning = false
-        VpnStateHolder.setState(VpnState.Disconnected, "Serviço encerrado")
+        if (VpnStateHolder.state.value !is VpnState.Error) {
+            VpnStateHolder.setState(VpnState.Disconnected, "Serviço encerrado")
+        }
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -139,11 +141,12 @@ class ONetVpnService : VpnService() {
         if (coreInitialized.compareAndSet(false, true)) {
             runCatching {
                 Seq.setContext(applicationContext)
-                val deviceKey = Settings.Secure.getString(
+                val rawAndroidId = Settings.Secure.getString(
                     contentResolver,
                     Settings.Secure.ANDROID_ID
-                ).orEmpty().ifBlank { "onet-vpn-default-key" }
-                Libv2ray.initCoreEnv(filesDir.absolutePath, deviceKey)
+                ).orEmpty()
+                val xudpBaseKey = XrayConfigBuilder.deriveXudpBaseKey(rawAndroidId)
+                Libv2ray.initCoreEnv(filesDir.absolutePath, xudpBaseKey)
                 val version = runCatching { Libv2ray.checkVersionX() }.getOrDefault("Xray-core")
                 VpnStateHolder.updateStats { it.copy(coreVersion = version) }
             }.onFailure { err ->

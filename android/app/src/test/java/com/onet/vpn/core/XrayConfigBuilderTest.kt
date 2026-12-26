@@ -3,10 +3,26 @@ package com.onet.vpn.core
 import com.onet.vpn.model.VpnProfile
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Base64
 
 class XrayConfigBuilderTest {
+
+    @Test
+    fun derivesValid32ByteBase64UrlXudpBaseKey() {
+        val key = XrayConfigBuilder.deriveXudpBaseKey("a1b2c3d4e5f60718")
+        assertFalse(key.contains("="))
+        assertFalse(key.contains("\n"))
+        assertFalse(key.contains("+"))
+        assertFalse(key.contains("/"))
+        val decoded = Base64.getUrlDecoder().decode(key)
+        assertEquals(32, decoded.size)
+
+        val fallback = XrayConfigBuilder.deriveXudpBaseKey("")
+        assertEquals(32, Base64.getUrlDecoder().decode(fallback).size)
+    }
 
     @Test
     fun buildsDualStackTunVlessWsTlsConfig() {

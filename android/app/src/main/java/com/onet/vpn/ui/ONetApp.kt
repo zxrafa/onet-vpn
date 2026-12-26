@@ -221,6 +221,10 @@ fun ONetApp(
                             val uri = VlessUriParser.toUri(selectedProfile)
                             validationDialogResult = VlessUriParser.validate(uri)
                         },
+                        onCopyError = { errText ->
+                            copyToClipboard(context, "ONet Error", errText)
+                            showMessage("Erro copiado")
+                        },
                         modifier = Modifier.weight(1f)
                     )
                 } else {
@@ -436,6 +440,7 @@ private fun HomeScreen(
     onPasteLink: () -> Unit,
     onScanQr: () -> Unit,
     onValidateActive: () -> Unit,
+    onCopyError: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalONetPalette.current
@@ -523,14 +528,59 @@ private fun HomeScreen(
             onClick = onToggleConnection
         )
 
-        val eventMessage = if (vpnState is VpnState.Error) vpnState.message else stats.lastEvent
-        Text(
-            text = eventMessage,
-            style = MaterialTheme.typography.bodyMedium,
-            color = if (vpnState is VpnState.Error) palette.error else palette.textSecondary,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis
-        )
+        if (vpnState is VpnState.Error) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                shape = RoundedCornerShape(16.dp),
+                color = palette.error.copy(alpha = 0.1f),
+                border = BorderStroke(1.dp, palette.error.copy(alpha = 0.35f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Detalhes do erro",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = palette.error
+                        )
+                        TextButton(
+                            onClick = { onCopyError(vpnState.message) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = "Copiar erro",
+                                tint = palette.error,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Copiar", color = palette.error, style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                    Text(
+                        text = vpnState.message,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                        color = palette.error
+                    )
+                }
+            }
+        } else {
+            Text(
+                text = stats.lastEvent,
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.textSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
 
         Spacer(modifier = Modifier.height(18.dp))
 

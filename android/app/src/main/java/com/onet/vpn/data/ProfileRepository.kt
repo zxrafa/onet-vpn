@@ -127,12 +127,13 @@ class ProfileRepository(context: Context) {
         fun defaultProfiles(): List<VpnProfile> = listOf(
             VpnProfile(
                 id = "default-acquacloud-tls",
-                name = "AcquaCloud VPS · TLS 443",
-                serverAddress = "seu-servidor.acquacloud.com",
+                name = "AcquaCloud · onet-vpn.acq.lat",
+                serverAddress = "onet-vpn.acq.lat",
                 port = 443,
                 uuid = SAMPLE_UUID,
                 wsPath = "/ws",
-                sni = "seu-servidor.acquacloud.com",
+                wsHost = "onet-vpn.acq.lat",
+                sni = "onet-vpn.acq.lat",
                 tlsEnabled = true,
                 allowInsecure = false,
                 fingerprint = "chrome",
