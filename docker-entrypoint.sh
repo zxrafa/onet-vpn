@@ -3,13 +3,18 @@ set -eu
 
 PORT="${PORT:-8080}"
 WS_PATH="${WS_PATH:-/ws}"
+XHTTP_PATH="${XHTTP_PATH:-/xhttp}"
 VLESS_UUID="${VLESS_UUID:-4ad08bb6-4f7a-4553-a085-a91b19e63a25}"
-PUBLIC_HOST="${PUBLIC_HOST:-SEU-APP.acq.lat}"
+PUBLIC_HOST="${PUBLIC_HOST:-onet-vpn.acq.lat}"
 
-# Ensure WS_PATH starts with /
+# Ensure paths start with /
 case "${WS_PATH}" in
   /*) ;;
   *) WS_PATH="/${WS_PATH}" ;;
+esac
+case "${XHTTP_PATH}" in
+  /*) ;;
+  *) XHTTP_PATH="/${XHTTP_PATH}" ;;
 esac
 
 mkdir -p /tmp/nginx/client_body /tmp/nginx/proxy /tmp/nginx/fastcgi /tmp/nginx/uwsgi /tmp/nginx/scgi
@@ -17,14 +22,21 @@ mkdir -p /tmp/nginx/client_body /tmp/nginx/proxy /tmp/nginx/fastcgi /tmp/nginx/u
 cat > /tmp/nginx.conf <<EOF
 pid /tmp/nginx.pid;
 error_log /dev/stderr warn;
-worker_processes 1;
+worker_processes 2;
 
 events {
-    worker_connections 512;
+    worker_connections 1024;
+    multi_accept on;
 }
 
 http {
     access_log off;
+    sendfile on;
+    tcp_nodelay on;
+    tcp_nopush off;
+    keepalive_timeout 65;
+    keepalive_requests 10000;
+
     client_body_temp_path /tmp/nginx/client_body;
     proxy_temp_path /tmp/nginx/proxy;
     fastcgi_temp_path /tmp/nginx/fastcgi;
@@ -60,6 +72,26 @@ http {
             proxy_set_header X-Real-IP \$remote_addr;
             proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
             proxy_buffering off;
+            proxy_request_buffering off;
+            proxy_socket_keepalive on;
+            proxy_connect_timeout 10s;
+            proxy_read_timeout 3600s;
+            proxy_send_timeout 3600s;
+        }
+
+        location ^~ ${XHTTP_PATH} {
+            proxy_redirect off;
+            proxy_pass http://127.0.0.1:10081;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host \$http_host;
+            proxy_set_header X-Real-IP \$remote_addr;
+            proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+            proxy_buffering off;
+            proxy_request_buffering off;
+            proxy_socket_keepalive on;
+            client_max_body_size 0;
+            proxy_connect_timeout 10s;
             proxy_read_timeout 3600s;
             proxy_send_timeout 3600s;
         }
@@ -72,6 +104,17 @@ cat > /tmp/xray-config.json <<EOF
   "log": {
     "loglevel": "warning"
   },
+  "policy": {
+    "levels": {
+      "0": {
+        "handshake": 6,
+        "connIdle": 300,
+        "uplinkOnly": 2,
+        "downlinkOnly": 2,
+        "bufferSize": 512
+      }
+    }
+  },
   "inbounds": [
     {
       "tag": "vless-ws-local",
@@ -81,7 +124,8 @@ cat > /tmp/xray-config.json <<EOF
       "settings": {
         "clients": [
           {
-            "id": "${VLESS_UUID}"
+            "id": "${VLESS_UUID}",
+            "level": 0
           }
         ],
         "decryption": "none"
@@ -89,12 +133,59 @@ cat > /tmp/xray-config.json <<EOF
       "streamSettings": {
         "network": "ws",
         "security": "none",
+        "sockopt": {
+          "tcpNoDelay": true,
+          "trustedXForwardedFor": [
+            "127.0.0.1",
+            "::1"
+          ]
+        },
         "wsSettings": {
           "path": "${WS_PATH}"
         }
       },
       "sniffing": {
         "enabled": true,
+        "routeOnly": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ]
+      }
+    },
+    {
+      "tag": "vless-xhttp-local",
+      "listen": "127.0.0.1",
+      "port": 10081,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "${VLESS_UUID}",
+            "level": 0
+          }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "none",
+        "sockopt": {
+          "tcpNoDelay": true,
+          "trustedXForwardedFor": [
+            "127.0.0.1",
+            "::1"
+          ]
+        },
+        "xhttpSettings": {
+          "path": "${XHTTP_PATH}",
+          "mode": "auto"
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "routeOnly": true,
         "destOverride": [
           "http",
           "tls",
@@ -109,7 +200,13 @@ cat > /tmp/xray-config.json <<EOF
       "protocol": "freedom",
       "streamSettings": {
         "sockopt": {
-          "domainStrategy": "UseIP"
+          "domainStrategy": "UseIP",
+          "tcpNoDelay": true,
+          "tcpKeepAliveIdle": 45,
+          "happyEyeballs": {
+            "tryDelayMs": 150,
+            "interleave": 1
+          }
         }
       }
     },
@@ -142,19 +239,23 @@ EOF
 
 /usr/local/bin/xray run -test -config /tmp/xray-config.json
 
-ENCODED_PATH="$(printf '%s' "${WS_PATH}" | sed 's|/|%2F|g')"
+ENCODED_WS_PATH="$(printf '%s' "${WS_PATH}" | sed 's|/|%2F|g')"
+ENCODED_XHTTP_PATH="$(printf '%s' "${XHTTP_PATH}" | sed 's|/|%2F|g')"
 
 echo "===================================================================="
-echo "  ONet VPN PaaS (AcquaCloud) pronto"
-echo "  Porta interna: ${PORT} (HTTP/WS) | Health: / e /health"
-echo "  WS Path: ${WS_PATH}"
-echo "  UUID:    ${VLESS_UUID}"
+echo "  ONet VPN PaaS (AcquaCloud) pronto (WS + XHTTP H2)"
+echo "  Porta interna: ${PORT} | Health: / e /health"
+echo "  WS Path:    ${WS_PATH} (suporta ?ed=2048)"
+echo "  XHTTP Path: ${XHTTP_PATH}"
+echo "  UUID:       ${VLESS_UUID}"
 echo ""
-echo "  Link VLESS (troque ${PUBLIC_HOST} pelo domínio HTTPS gerado):"
-echo "  vless://${VLESS_UUID}@${PUBLIC_HOST}:443?encryption=none&security=tls&type=ws&path=${ENCODED_PATH}&sni=${PUBLIC_HOST}&host=${PUBLIC_HOST}&fp=chrome#ONet-AcquaCloud"
+echo "  Link VLESS WS:"
+echo "  vless://${VLESS_UUID}@${PUBLIC_HOST}:443?encryption=none&security=tls&type=ws&path=${ENCODED_WS_PATH}&sni=${PUBLIC_HOST}&host=${PUBLIC_HOST}&fp=ios#ONet-AcquaCloud-WS"
+echo "  Link VLESS XHTTP:"
+echo "  vless://${VLESS_UUID}@${PUBLIC_HOST}:443?encryption=none&security=tls&type=xhttp&path=${ENCODED_XHTTP_PATH}&sni=${PUBLIC_HOST}&host=${PUBLIC_HOST}&fp=ios#ONet-AcquaCloud-XHTTP"
 echo "===================================================================="
 
-nginx -t -c /tmp/nginx.conf
-nginx -c /tmp/nginx.conf
+nginx -e /dev/stderr -t -c /tmp/nginx.conf
+nginx -e /dev/stderr -c /tmp/nginx.conf
 
 exec /usr/local/bin/xray run -config /tmp/xray-config.json
