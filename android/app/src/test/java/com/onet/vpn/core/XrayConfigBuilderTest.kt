@@ -41,14 +41,26 @@ class XrayConfigBuilderTest {
             dualStackIpv6 = true
         )
 
-        val json = JSONObject(XrayConfigBuilder.buildClientConfig(profile, includeTunInbound = true))
+        val json = JSONObject(
+            XrayConfigBuilder.buildClientConfig(
+                profile = profile,
+                includeTunInbound = true,
+                resolvedServerIps = listOf("104.21.10.20", "172.67.30.40")
+            )
+        )
 
         val dns = json.getJSONObject("dns")
+        assertEquals("dns-out", dns.getString("tag"))
         assertEquals("UseIP", dns.getString("queryStrategy"))
         val dnsServers = dns.getJSONArray("servers")
-        assertEquals("1.1.1.1", dnsServers.getString(0))
-        assertEquals("8.8.8.8", dnsServers.getString(1))
-        assertEquals("2606:4700:4700::1111", dnsServers.getString(2))
+        assertEquals("dns-direct", dnsServers.getJSONObject(0).getString("tag"))
+        assertEquals("full:vpn.acquacloud.com", dnsServers.getJSONObject(0).getJSONArray("domains").getString(0))
+        assertEquals("1.1.1.1", dnsServers.getString(1))
+        assertEquals("8.8.8.8", dnsServers.getString(2))
+        assertEquals("2606:4700:4700::1111", dnsServers.getString(3))
+        val hosts = dns.getJSONObject("hosts").getJSONArray("vpn.acquacloud.com")
+        assertEquals("104.21.10.20", hosts.getString(0))
+        assertEquals("172.67.30.40", hosts.getString(1))
 
         val inbounds = json.getJSONArray("inbounds")
         val tun = inbounds.getJSONObject(0)
@@ -69,9 +81,17 @@ class XrayConfigBuilderTest {
         val stream = proxy.getJSONObject("streamSettings")
         assertEquals("ws", stream.getString("network"))
         assertEquals("tls", stream.getString("security"))
+        assertEquals("UseIP", stream.getJSONObject("sockopt").getString("domainStrategy"))
         assertEquals("/ws", stream.getJSONObject("wsSettings").getString("path"))
+        assertEquals("vpn.acquacloud.com", stream.getJSONObject("wsSettings").getString("host"))
         val tlsSettings = stream.getJSONObject("tlsSettings")
         assertTrue(!tlsSettings.has("allowInsecure"))
         assertEquals("abc123def456", tlsSettings.getString("pinnedPeerCertSha256"))
+
+        val rules = json.getJSONObject("routing").getJSONArray("rules")
+        assertEquals("dns-direct", rules.getJSONObject(0).getJSONArray("inboundTag").getString(0))
+        assertEquals("direct", rules.getJSONObject(0).getString("outboundTag"))
+        assertEquals("dns-out", rules.getJSONObject(1).getJSONArray("inboundTag").getString(0))
+        assertEquals("proxy", rules.getJSONObject(1).getString("outboundTag"))
     }
 }

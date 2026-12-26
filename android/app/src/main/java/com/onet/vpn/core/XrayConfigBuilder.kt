@@ -15,7 +15,11 @@ object XrayConfigBuilder {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
     }
 
-    fun buildClientConfig(profile: VpnProfile, includeTunInbound: Boolean = true): String {
+    fun buildClientConfig(
+        profile: VpnProfile,
+        includeTunInbound: Boolean = true,
+        resolvedServerIps: List<String> = emptyList()
+    ): String {
         val root = JSONObject()
 
         root.put(
@@ -47,7 +51,7 @@ object XrayConfigBuilder {
                 )
         )
 
-        root.put("dns", buildDns(profile))
+        root.put("dns", buildDns(profile, resolvedServerIps))
         root.put("inbounds", buildInbounds(profile, includeTunInbound))
         root.put("outbounds", buildOutbounds(profile))
         root.put("routing", buildRouting())
@@ -55,8 +59,33 @@ object XrayConfigBuilder {
         return root.toString(2)
     }
 
-    private fun buildDns(profile: VpnProfile): JSONObject {
+    fun isIpLiteral(value: String): Boolean {
+        val trimmed = value.trim().removePrefix("[").removeSuffix("]")
+        if (trimmed.isEmpty()) return false
+        if (trimmed.contains(":")) return true
+        val parts = trimmed.split(".")
+        return parts.size == 4 && parts.all { part ->
+            val num = part.toIntOrNull()
+            num != null && num in 0..255
+        }
+    }
+
+    private fun buildDns(profile: VpnProfile, resolvedServerIps: List<String>): JSONObject {
         val servers = JSONArray()
+        val serverHost = profile.serverAddress.trim()
+        val isDomain = serverHost.isNotEmpty() && !isIpLiteral(serverHost)
+        val primaryDns = profile.primaryDns.trim().ifBlank { VpnProfile.DEFAULT_PRIMARY_DNS }
+
+        if (isDomain) {
+            servers.put(
+                JSONObject()
+                    .put("address", primaryDns)
+                    .put("domains", JSONArray().put("full:$serverHost"))
+                    .put("skipFallback", true)
+                    .put("tag", "dns-direct")
+            )
+        }
+
         val candidates = mutableListOf(
             profile.primaryDns.trim(),
             profile.secondaryDns.trim()
@@ -74,9 +103,19 @@ object XrayConfigBuilder {
             servers.put(VpnProfile.DEFAULT_SECONDARY_DNS)
         }
 
-        return JSONObject()
+        val dns = JSONObject()
+            .put("tag", "dns-out")
             .put("servers", servers)
             .put("queryStrategy", if (profile.dualStackIpv6) "UseIP" else "UseIPv4")
+
+        val cleanIps = resolvedServerIps.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (isDomain && cleanIps.isNotEmpty()) {
+            val hostArray = JSONArray()
+            cleanIps.forEach { hostArray.put(it) }
+            dns.put("hosts", JSONObject().put(serverHost, hostArray))
+        }
+
+        return dns
     }
 
     private fun buildInbounds(profile: VpnProfile, includeTunInbound: Boolean): JSONArray {
@@ -139,6 +178,7 @@ object XrayConfigBuilder {
             .put("port", profile.port)
             .put("users", JSONArray().put(user))
 
+        val domainStrategy = if (profile.dualStackIpv6) "UseIP" else "UseIPv4"
         val streamSettings = JSONObject()
             .put("network", profile.transport.lowercase())
             .put("security", if (profile.tlsEnabled) "tls" else "none")
@@ -147,13 +187,21 @@ object XrayConfigBuilder {
                 JSONObject()
                     .put("tcpFastOpen", false)
                     .put("tcpKeepAliveIdle", 100)
+                    .put("domainStrategy", domainStrategy)
+                    .put(
+                        "happyEyeballs",
+                        JSONObject()
+                            .put("tryDelayMs", 250)
+                            .put("interleave", 2)
+                    )
             )
 
         if (profile.transport.equals("ws", ignoreCase = true)) {
             val normalizedPath = if (profile.wsPath.startsWith("/")) profile.wsPath else "/${profile.wsPath}"
             val wsSettings = JSONObject().put("path", normalizedPath)
-            if (profile.wsHost.isNotBlank()) {
-                wsSettings.put("host", profile.wsHost.trim())
+            val wsHostValue = profile.wsHost.ifBlank { profile.sni.ifBlank { profile.serverAddress } }.trim()
+            if (wsHostValue.isNotBlank()) {
+                wsSettings.put("host", wsHostValue)
             }
             streamSettings.put("wsSettings", wsSettings)
         }
@@ -209,14 +257,29 @@ object XrayConfigBuilder {
     }
 
     private fun buildRouting(): JSONObject {
-        val inboundTags = JSONArray().put("tun").put("socks")
+        val dnsDirectRule = JSONObject()
+            .put("type", "field")
+            .put("inboundTag", JSONArray().put("dns-direct"))
+            .put("outboundTag", "direct")
+
+        val dnsOutRule = JSONObject()
+            .put("type", "field")
+            .put("inboundTag", JSONArray().put("dns-out"))
+            .put("outboundTag", "proxy")
+
         val proxyRule = JSONObject()
             .put("type", "field")
-            .put("inboundTag", inboundTags)
+            .put("inboundTag", JSONArray().put("tun").put("socks"))
             .put("outboundTag", "proxy")
 
         return JSONObject()
             .put("domainStrategy", "AsIs")
-            .put("rules", JSONArray().put(proxyRule))
+            .put(
+                "rules",
+                JSONArray()
+                    .put(dnsDirectRule)
+                    .put(dnsOutRule)
+                    .put(proxyRule)
+            )
     }
 }

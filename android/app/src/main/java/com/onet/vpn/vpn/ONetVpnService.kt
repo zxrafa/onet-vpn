@@ -205,7 +205,13 @@ class ONetVpnService : VpnService() {
             }
             vpnInterface = tunFd
 
-            val xrayConfig = XrayConfigBuilder.buildClientConfig(profile, includeTunInbound = true)
+            val resolvedIps = resolveServerIps(profile.serverAddress, profile.dualStackIpv6)
+            Log.i(TAG, "Resolved ${profile.serverAddress} -> $resolvedIps")
+            val xrayConfig = XrayConfigBuilder.buildClientConfig(
+                profile = profile,
+                includeTunInbound = true,
+                resolvedServerIps = resolvedIps
+            )
             try {
                 coreController?.startLoop(xrayConfig, tunFd.fd)
             } catch (e: Exception) {
@@ -395,22 +401,52 @@ class ONetVpnService : VpnService() {
         }
     }
 
+    private fun resolveServerIps(host: String, dualStackIpv6: Boolean): List<String> {
+        val cleanHost = host.trim().removePrefix("[").removeSuffix("]")
+        if (cleanHost.isEmpty() || XrayConfigBuilder.isIpLiteral(cleanHost)) {
+            return emptyList()
+        }
+        return runCatching {
+            val addresses = InetAddress.getAllByName(cleanHost)
+            val ipv4 = mutableListOf<String>()
+            val ipv6 = mutableListOf<String>()
+            for (addr in addresses) {
+                val ip = addr.hostAddress?.substringBefore('%')?.trim().orEmpty()
+                if (ip.isEmpty()) continue
+                when {
+                    addr is Inet4Address -> ipv4 += ip
+                    addr is Inet6Address && dualStackIpv6 -> ipv6 += ip
+                }
+            }
+            (ipv4 + ipv6).distinct()
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to resolve server domain $cleanHost", err)
+        }.getOrDefault(emptyList())
+    }
+
     private suspend fun measurePingInternal() {
         val controller = coreController
         VpnStateHolder.updateStats { it.copy(isMeasuringPing = true) }
+        var pingError: String? = null
         val result = try {
             if (isTunnelRunning && controller?.isRunning == true) {
                 controller.measureDelay(PING_TEST_URL)
             } else {
                 initCoreEnvIfNeeded()
                 val profile = ProfileRepository(applicationContext).getSelectedProfile()
-                val config = XrayConfigBuilder.buildClientConfig(profile, includeTunInbound = false)
+                val resolvedIps = resolveServerIps(profile.serverAddress, profile.dualStackIpv6)
+                val config = XrayConfigBuilder.buildClientConfig(
+                    profile = profile,
+                    includeTunInbound = false,
+                    resolvedServerIps = resolvedIps
+                )
                 Libv2ray.measureOutboundDelay(config, PING_TEST_URL)
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "Ping test failed", e)
+            pingError = e.message?.take(120) ?: e.javaClass.simpleName
             -1L
         }
 
@@ -418,7 +454,11 @@ class ONetVpnService : VpnService() {
             it.copy(
                 pingMs = result.takeIf { ms -> ms > 0L },
                 isMeasuringPing = false,
-                lastEvent = if (result > 0L) "Latência atual: ${result} ms" else "Sem resposta no teste de ping"
+                lastEvent = when {
+                    result > 0L -> "Latência atual: ${result} ms"
+                    !pingError.isNullOrBlank() -> "Ping falhou: $pingError"
+                    else -> "Sem resposta no teste de ping"
+                }
             )
         }
     }
